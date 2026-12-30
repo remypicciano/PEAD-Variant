@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PEAD — Post-Earnings Announcement Drift</title>
+  <meta name="description" content="A walkthrough of a Post-Earnings Announcement Drift backtest: data, events, signals, execution, portfolio and results.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="progress"><span id="progress-bar"></span></div>
+  <div class="ambient" aria-hidden="true"></div>
+
+  <aside class="rail" aria-label="Sections">
+    <a class="brand" href="#hero">PEAD<span>.</span></a>
+    <nav id="rail-nav"></nav>
+    <div class="rail-foot">
+      <span class="pill">v1.0</span>
+      <span id="rail-date"></span>
+    </div>
+  </aside>
+
+  <main>
+    <!-- HERO -->
+    <header id="hero" class="chapter hero" data-nav="Start" data-title="Start">
+      <div class="hero-bg" id="hero-chart" aria-hidden="true"></div>
+      <div class="hero-inner">
+        <p class="kicker">A backtest in eight steps</p>
+        <h1>Post-Earnings<br><em>Announcement Drift</em></h1>
+        <p class="lede">
+          When a company beats or misses earnings, the market often reacts on day one.
+          Then it keeps drifting in the same direction. This is the full process of
+          testing whether that drift can be traded: from raw price and earnings files
+          to signals, fills, a portfolio and an honest verdict.
+        </p>
+        <div class="hero-stats" id="hero-stats"></div>
+        <div class="hero-cta">
+          <a href="#overview" class="btn btn-primary">Start the walkthrough</a>
+          <span class="hero-meta" id="hero-meta"></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- 01 OVERVIEW -->
+    <section id="overview" class="chapter" data-nav="01 Idea" data-title="The idea">
+      <div class="wrap">
+        <p class="step">01 — The idea</p>
+        <h2>Two simple observations</h2>
+        <p class="intro">
+          PEAD is a well documented market effect. Important company news does not
+          get priced in all at once. It gets priced in gradually.
+        </p>
+        <div class="grid two">
+          <article class="card reveal">
+            <span class="card-num">A</span>
+            <h3>Surprises carry information</h3>
+            <p>EPS surprise <code>S</code> is the percent gap between what analysts
+              expected and what the company reported. A positive surprise is good news.</p>
+            <div class="formula">S = (actual EPS − estimated EPS) / |estimated EPS|</div>
+          </article>
+          <article class="card reveal">
+            <span class="card-num">B</span>
+            <h3>The market drifts toward it</h3>
+            <p>A stock that beat by 10% may only move part of the way on day one.
+              Over the following weeks it tends to keep drifting in the direction of
+              the surprise.</p>
+            <div class="formula">S &gt; 0 → LONG &nbsp;&nbsp;·&nbsp;&nbsp; S &lt; 0 → SHORT</div>
+          </article>
+        </div>
+
+        <div class="pipeline reveal" id="pipeline">
+          <div class="pipe-node"><span>01</span><b>Data</b><small>prices + earnings</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-node"><span>02</span><b>Events</b><small>prices around earnings</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-node"><span>03</span><b>Signals</b><small>long / short / pass</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-node"><span>04</span><b>Execution</b><small>fills and costs</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-node"><span>05</span><b>Portfolio</b><small>cash, positions, equity</small></div>
+        </div>
+
+        <div class="callout reveal">
+          <b>Keep it simple.</b> The rule below is the baseline from the first draft.
+          Four enhancements from the strategy plan are then tested one at a time, so
+          we can see which one helps and which one hurts.
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 DATA -->
+    <section id="data" class="chapter" data-nav="02 Data" data-title="Data">
+      <div class="wrap">
+        <p class="step">02 — Data</p>
+        <h2>Two datasets, one calendar</h2>
+        <p class="intro">
+          Daily prices come from Stooq files checked into the repo. Earnings dates,
+          EPS estimates and reported EPS come from Yahoo Finance and are cached, so
+          the backtest repeats offline.
+        </p>
+        <div class="stats-grid" id="data-stats"></div>
+
+        <div class="grid two">
+          <article class="card reveal">
+            <h3>The universe <span class="muted" id="universe-count"></span></h3>
+            <p class="small">U.S. small and mid-cap stocks. Each chip is one ticker in the test.</p>
+            <div class="ticker-cloud" id="ticker-cloud"></div>
+          </article>
+          <article class="card reveal">
+            <h3>How big are the surprises?</h3>
+            <p class="small">Count of earnings events by absolute EPS surprise.</p>
+            <div class="chart-box" id="surprise-hist"></div>
+          </article>
+        </div>
+
+        <div class="callout reveal" id="data-callout"></div>
+      </div>
+    </section>
+
+    <!-- 03 EVENTS -->
+    <section id="events" class="chapter" data-nav="03 Events" data-title="Events">
+      <div class="wrap">
+        <p class="step">03 — Events</p>
+        <h2>One earnings date becomes one event</h2>
+        <p class="intro">
+          For each earnings date the engine attaches the last close before it and the
+          first close after it. Those are the only prices the signal is allowed to see.
+        </p>
+
+        <div class="anatomy reveal" id="event-anatomy">
+          <div class="ana-node"><span class="ana-dot teal"></span><b>Previous close</b><small>last trading day before earnings</small></div>
+          <div class="ana-link"></div>
+          <div class="ana-node"><span class="ana-dot amber"></span><b>Earnings day</b><small>EPS surprise + timing</small></div>
+          <div class="ana-link"></div>
+          <div class="ana-node"><span class="ana-dot indigo"></span><b>Day +1 close</b><small>price confirmation</small></div>
+          <div class="ana-link"></div>
+          <div class="ana-node"><span class="ana-dot teal"></span><b>Entry close</b><small>the next trading day</small></div>
+          <div class="ana-link"></div>
+          <div class="ana-node"><span class="ana-dot violet"></span><b>Hold 60 days</b><small>or stop out early</small></div>
+          <div class="ana-link"></div>
+          <div class="ana-node"><span class="ana-dot rose"></span><b>Exit close</b><small>60 trading days later</small></div>
+        </div>
+
+        <div class="card reveal table-card">
+          <div class="table-head">
+            <h3>Events in 2024 <span class="muted">— first 12 of the year</span></h3>
+            <div class="legend-inline">
+              <span><i class="dot up"></i>Long</span>
+              <span><i class="dot down"></i>Short</span>
+              <span><i class="dot muted-dot"></i>No trade</span>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table id="events-table">
+              <thead>
+                <tr>
+                  <th>Ticker</th>
+                  <th>Earnings</th>
+                  <th>Timing</th>
+                  <th class="num">Estimate</th>
+                  <th class="num">Actual</th>
+                  <th class="num">Surprise</th>
+                  <th class="num">Prev close</th>
+                  <th class="num">Day +1 close</th>
+                  <th class="num">Day +1 return</th>
+                  <th>Decision</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <p class="small muted reveal">
+          A signal needs the surprise and the day+1 move to agree in sign. When the
+          surprise is positive but the stock fell on day one, the event is skipped.
+        </p>
+      </div>
+    </section>
+
+    <!-- 04 SIGNALS -->
+    <section id="signals" class="chapter" data-nav="04 Signals" data-title="Signals">
+      <div class="wrap">
+        <p class="step">04 — Signals</p>
+        <h2>Most events do not become trades</h2>
+        <p class="intro">
+          The rule is strict on purpose: the market has to agree with the surprise on
+          day one. Everything else is filtered out.
+        </p>
+
+        <div class="grid two">
+          <article class="card reveal">
+            <h3>The filter</h3>
+            <div class="funnel" id="signals-funnel"></div>
+            <div class="split" id="signals-split"></div>
+          </article>
+          <article class="card reveal">
+            <h3>Signals by year</h3>
+            <div class="chart-box" id="year-chart"></div>
+            <div class="timing" id="signals-timing"></div>
+          </article>
+        </div>
+        <div class="callout reveal" id="signals-callout"></div>
+      </div>
+    </section>
+
+    <!-- 05 EXECUTION -->
+    <section id="execution" class="chapter" data-nav="05 Execution" data-title="Execution">
+      <div class="wrap">
+        <p class="step">05 — Execution</p>
+        <h2>From signal to fill</h2>
+        <p class="intro">
+          A signal is not a trade. Every trade pays slippage and commission on both
+          sides, and enters or exits at the close of the signal dates.
+        </p>
+
+        <div class="stats-grid thirds" id="cost-stats"></div>
+
+        <div class="card reveal">
+          <div class="table-head">
+            <div>
+              <h3 id="trade-title">Example trade</h3>
+              <p class="small muted" id="trade-subtitle"></p>
+            </div>
+            <div class="badge" id="trade-badge"></div>
+          </div>
+          <div class="chart-box tall" id="trade-chart"></div>
+          <div class="trade-steps" id="trade-steps"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 06 PORTFOLIO -->
+    <section id="portfolio" class="chapter" data-nav="06 Portfolio" data-title="Portfolio">
+      <div class="wrap">
+        <p class="step">06 — Portfolio</p>
+        <h2>A portfolio, not a pile of trades</h2>
+        <p class="intro">
+          Starting cash is $100,000. Signals that enter on the same day share a budget
+          of 2% of equity each. Cash, exposure and position limits decide how much of
+          that budget becomes a real position. Equity is marked to market every day.
+        </p>
+
+        <div class="stats-grid thirds" id="portfolio-stats"></div>
+
+        <div class="card reveal chart-card">
+          <div class="table-head">
+            <h3>Equity curves <span class="muted">— weekly closes</span></h3>
+            <div class="legend" id="equity-legend"></div>
+          </div>
+          <div class="chart-box xl" id="equity-chart"></div>
+          <p class="small muted">Click a name to show or hide its line. Hover the chart to read values on any date.</p>
+        </div>
+
+        <div class="grid two">
+          <article class="card reveal">
+            <h3>Drawdown <span class="muted">— baseline vs SPY</span></h3>
+            <div class="chart-box" id="drawdown-chart"></div>
+          </article>
+          <article class="card reveal">
+            <h3>Exposure <span class="muted">— baseline</span></h3>
+            <div class="chart-box" id="exposure-chart"></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 07 RESULTS -->
+    <section id="results" class="chapter" data-nav="07 Results" data-title="Results">
+      <div class="wrap">
+        <p class="step">07 — Results</p>
+        <h2>What actually helped?</h2>
+        <p class="intro">
+          Each enhancement is tested on its own against the baseline. Two benchmarks
+          use the same window, starting capital and calendar.
+        </p>
+
+        <div class="verdict-grid" id="verdict-cards"></div>
+
+        <div class="card reveal">
+          <div class="table-head">
+            <h3>Head to head</h3>
+            <span class="muted small">Same window for every row · costs included</span>
+          </div>
+          <div class="result-bars" id="result-bars"></div>
+        </div>
+
+        <div class="card reveal table-card">
+          <h3>All metrics</h3>
+          <div class="table-scroll">
+            <table id="metrics-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th class="num">End equity</th>
+                  <th class="num">CAGR</th>
+                  <th class="num">Sharpe</th>
+                  <th class="num">Sortino</th>
+                  <th class="num">Max DD</th>
+                  <th class="num">Volatility</th>
+                  <th class="num">Trades</th>
+                  <th class="num">Win rate</th>
+                  <th class="num">Avg trade</th>
+                  <th class="num">Profit factor</th>
+                  <th class="num">Avg exposure</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card reveal">
+          <div class="table-head">
+            <h3>Sample of trades <span class="muted">— full model, most recent 12</span></h3>
+          </div>
+          <div class="table-scroll">
+            <table id="trades-table">
+              <thead>
+                <tr>
+                  <th>Ticker</th>
+                  <th>Side</th>
+                  <th>Earnings</th>
+                  <th>Entry</th>
+                  <th>Exit</th>
+                  <th class="num">Surprise</th>
+                  <th class="num">Volatility</th>
+                  <th class="num">Entry</th>
+                  <th class="num">Exit</th>
+                  <th class="num">Net return</th>
+                  <th>Exit type</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 08 LIMITS -->
+    <section id="limits" class="chapter" data-nav="08 Limits" data-title="Limits & next">
+      <div class="wrap">
+        <p class="step">08 — Limits and next steps</p>
+        <h2>What this test cannot tell us</h2>
+        <p class="intro">
+          A backtest is a claim about the past, built on assumptions. These are the
+          gaps that matter most.
+        </p>
+
+        <div class="grid three" id="limits-grid"></div>
+
+        <div class="grid two">
+          <article class="card reveal">
+            <h3>Next steps</h3>
+            <ul class="list">
+              <li>Out-of-sample and walk-forward tests on new years</li>
+              <li>A wider, sector-balanced universe</li>
+              <li>Dividend and split adjusted prices</li>
+              <li>Short borrow fees and locate limits</li>
+              <li>Volatility based stops and alternative exit rules</li>
+              <li>Bootstrap confidence intervals on returns</li>
+            </ul>
+          </article>
+          <article class="card reveal">
+            <h3>Reproduce it</h3>
+            <pre class="code"><code>pip install -r requirements.txt
+python backtest/engine.py
+python -m http.server 8000 --directory web</code></pre>
+            <p class="small muted">
+              The engine writes <code>web/data/results.json</code>. This page reads
+              that file. Re-run the engine to refresh every number here.
+            </p>
+            <div class="sources" id="sources"></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div class="wrap footer-inner">
+        <span>PEAD backtest walkthrough</span>
+        <span id="footer-meta"></span>
+      </div>
+    </footer>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>
