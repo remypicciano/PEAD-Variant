@@ -1,82 +1,157 @@
-# only a decision maker, doesn't handle execution
-# use volatility based trade sizing somewhere else
-from dataclasses import dataclass
-from datetime import date 
-import pandas as pd 
+# Strategy logic only: decides whether an event becomes a signal and when
+# that signal would enter and exit. It does not touch cash or portfolio state.
 
-HOLDING_PERIOD = 60 # temporary
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pandas as pd
+
+HOLDING_PERIOD = 60  # trading days
+VOLATILITY_WINDOW = 60  # trading days used to estimate volatility
+TRADING_DAYS_PER_YEAR = 252
+
 
 @dataclass
-class Signal: # signal structure for execution handling 
+class Signal:
     ticker: str
     event_date: pd.Timestamp
-    direction: str # maybe bool at some point?
-    eps_surprise: float
-    market_timing: str
+    direction: str  # "LONG" or "SHORT"
+    eps_surprise: float  # percent, e.g. 12.5 means +12.5%
+    market_timing: str  # "before", "during", "after"
+    entry_date: pd.Timestamp  # close of the day after confirmation
+    exit_date: pd.Timestamp  # planned exit at the close
+    confirmation_return: float  # day+1 return used for confirmation
+    volatility: float  # annualised volatility before the event
+    previous_close: float
+    next_close: float
 
-    entry_date: pd.Timestamp
-    exit_date: pd.Timestamp
 
-class Strategy: 
-    def __init__(self, prices: pd.DataFrame, events: pd.DataFrame):
-        self.prices = prices 
+@dataclass
+class StrategyConfig:
+    min_abs_surprise: float = 0.0  # percent; 0 means no threshold
+    holding_period: int = HOLDING_PERIOD
+    require_confirmation: bool = True
+
+
+class Strategy:
+    def __init__(
+        self,
+        prices: pd.DataFrame,
+        events: pd.DataFrame,
+        config: StrategyConfig | None = None,
+    ):
+        self.prices = prices
         self.events = events
+        self.config = config or StrategyConfig()
+        self.rejections = {
+            "below_threshold": 0,
+            "zero_surprise": 0,
+            "no_confirmation": 0,
+            "no_exit_dates": 0,
+        }
+        self._trading_dates = {
+            ticker: group.sort_values("date")["date"].reset_index(drop=True)
+            for ticker, group in self.prices.groupby("ticker")
+        }
+        self._volatility = self._precompute_volatility()
 
-    def _get_entry_exit(self, ticker: str, confirmation_date: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp] | None:
-        ticker_prices = self.prices[self.prices["ticker"].str.startswith(ticker)].copy()
-        ticker_prices = ticker_prices.sort_values("date")
+    def _precompute_volatility(self) -> dict[str, pd.Series]:
+        # Annualised rolling standard deviation of daily returns. The value
+        # is read at previous_date, so only pre-event prices are used.
+        result = {}
 
-        trading_dates = ticker_prices["date"].drop_duplicates().reset_index(drop=True)
+        for ticker, group in self.prices.groupby("ticker"):
+            close = group.sort_values("date").set_index("date")["close"]
+            daily_returns = close.pct_change()
+            rolling = daily_returns.rolling(VOLATILITY_WINDOW).std()
+            result[ticker] = rolling * (TRADING_DAYS_PER_YEAR ** 0.5)
 
-        confirmation_date = confirmation_date.tz_localize(None) if confirmation_date.tzinfo else confirmation_date
+        return result
+
+    def _lookup_volatility(self, ticker: str, day: pd.Timestamp) -> float:
+        series = self._volatility.get(ticker)
+        if series is None:
+            return 0.0
+
+        value = series.asof(day)
+        if pd.isna(value):
+            # Not enough history yet; fall back to a neutral 30% volatility.
+            return 0.30
+        return float(value)
+
+    def _get_entry_exit(
+        self, ticker: str, confirmation_date: pd.Timestamp
+    ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        trading_dates = self._trading_dates.get(ticker)
+        if trading_dates is None:
+            return None
+
         confirmation_position = trading_dates.searchsorted(confirmation_date)
-
-        entry_position = confirmation_position + 1 # day after movement
-        exit_position = entry_position + HOLDING_PERIOD - 1
+        entry_position = confirmation_position + 1  # day after confirmation
+        exit_position = entry_position + self.config.holding_period - 1
 
         if exit_position >= len(trading_dates):
             return None
 
-        entry_date = trading_dates.iloc[entry_position]
-        exit_date = trading_dates.iloc[exit_position]
-
-        return entry_date, exit_date
+        return trading_dates.iloc[entry_position], trading_dates.iloc[exit_position]
 
     def _eval_event(self, event: pd.Series) -> Signal | None:
-        eps_surprise = event["surprise_percent"]
-        previous_close = event["previous_close"]
-        next_close = event["next_close"]
+        eps_surprise = float(event["surprise_percent"])
+        previous_close = float(event["previous_close"])
+        next_close = float(event["next_close"])
+        confirmation_return = (next_close - previous_close) / previous_close
 
-        # This is the actual super simple strategy. 
+        if eps_surprise == 0:
+            self.rejections["zero_surprise"] += 1
+            return None
 
-        if eps_surprise > 0 and next_close > previous_close: # If EPS is positive and if the day after earnings call is bullish
-            direction = "LONG"
-        elif eps_surprise < 0 and next_close < previous_close: # vice versa
-            direction = "SHORT"
-        else: # No signal 
-            return None 
+        if abs(eps_surprise) < self.config.min_abs_surprise:
+            self.rejections["below_threshold"] += 1
+            return None
+
+        if self.config.require_confirmation:
+            if eps_surprise > 0 and confirmation_return > 0:
+                direction = "LONG"
+            elif eps_surprise < 0 and confirmation_return < 0:
+                direction = "SHORT"
+            else:
+                self.rejections["no_confirmation"] += 1
+                return None
+        else:
+            if eps_surprise > 0:
+                direction = "LONG"
+            else:
+                direction = "SHORT"
 
         dates = self._get_entry_exit(event["ticker"], event["next_date"])
-        if dates is None: 
+        if dates is None:
+            self.rejections["no_exit_dates"] += 1
             return None
-        entry_date, exit_date = dates 
+
+        entry_date, exit_date = dates
+        volatility = self._lookup_volatility(event["ticker"], event["previous_date"])
 
         return Signal(
             ticker=event["ticker"],
-            event_date=event["earnings_date"],
+            event_date=event["earnings_day"],
             direction=direction,
-            market_timing = event["market_timing"],
-            eps_surprise=eps_surprise, 
+            eps_surprise=eps_surprise,
+            market_timing=event["market_timing"],
             entry_date=entry_date,
             exit_date=exit_date,
-            )
+            confirmation_return=confirmation_return,
+            volatility=volatility,
+            previous_close=previous_close,
+            next_close=next_close,
+        )
+
     def build(self) -> list[Signal]:
         signals = []
 
         for _, event in self.events.iterrows():
             signal = self._eval_event(event)
-
-            if signal is not None: 
+            if signal is not None:
                 signals.append(signal)
 
-        return signals 
+        return signals
